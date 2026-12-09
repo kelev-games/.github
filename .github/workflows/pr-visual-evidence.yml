@@ -1,0 +1,60 @@
+# Required on every kelev-games repository by the org ruleset "pr-visual-evidence".
+# Ruleset-required workflows run only on opened/synchronize/reopened and merge_group;
+# editing the PR description does not re-run it. This job reads the live PR body
+# from the API, so "Re-run jobs" after adding screenshots picks up the edit.
+name: PR visual evidence
+
+on:
+  pull_request:
+  merge_group:
+
+permissions:
+  pull-requests: read
+
+jobs:
+  visual-evidence:
+    name: visual-evidence
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Skip merge queue
+        if: github.event_name == 'merge_group'
+        run: echo "Evidence was checked on the pull request."
+
+      - name: Check before/after evidence
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          raw=$(gh api "repos/$REPO/pulls/$PR" --jq '.body // ""')
+          # Drop CRs and HTML comments so template guidance and commented-out examples never count.
+          body=$(printf '%s' "$raw" | tr -d '\r' | perl -0pe 's/<!--.*?-->//gs')
+
+          ticked() { printf '%s\n' "$body" | grep -Eiq "^[[:space:]]*[-*][[:space:]]+\[[xX]\].*visual:$1"; }
+          fail() {
+            echo "::error title=Visual evidence::$1"
+            { echo "### Visual evidence: failed"; echo; echo "$1"; echo;
+              echo "Edit the PR description, then use **Re-run jobs** on this check (editing alone does not re-run it)."; } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          }
+          pass() { echo "$1"; { echo "### Visual evidence: passed"; echo; echo "$1"; } >> "$GITHUB_STEP_SUMMARY"; }
+
+          choices=()
+          for c in none before-after not-comparable; do ticked "$c" && choices+=("$c"); done
+          [ "${#choices[@]}" -eq 1 ] || fail "Tick exactly one box in the Visual evidence section (visual:none, visual:before-after or visual:not-comparable). Found ${#choices[@]}."
+
+          case "${choices[0]}" in
+            none)
+              pass "Declared no user-visible change." ;;
+            before-after)
+              images=$(printf '%s\n' "$body" | { grep -Eio '!\[[^]]*\]\([^)]+\)|<img[^>]+src=' || true; } | wc -l | tr -d ' ')
+              [ "$images" -ge 2 ] || fail "visual:before-after needs at least two images (before and after). Found $images."
+              pass "Before/after evidence present ($images images)." ;;
+            not-comparable)
+              printf '%s\n' "$body" | grep -Eiq '^[[:space:]]*\**reason\**:[[:space:]]*\S.{9,}' \
+                || fail "visual:not-comparable needs a 'Reason:' line explaining why before/after screenshots don't apply."
+              pass "Visual change declared not easily comparable, with a reason." ;;
+          esac
